@@ -33,6 +33,7 @@ Options:
   --fade <ms>             fade in and out over this many milliseconds (default: 0, off)
   --hold <ms>             time the screen stays fully covered
                           (default: 150 for blink, the length of a blink for fill)
+  --opacity <percent>     overlay opacity, 0-100 (default: 100)
   -V, --version           print version
   -h, --help              show this help
 ```
@@ -133,6 +134,7 @@ color = "#000000"
 movement = "blink"
 fade = 0
 hold = 150
+opacity = 100
 ```
 
 CLI flags override config file values.
@@ -201,6 +203,14 @@ fade = 300
 augenblick --movement fill --fade 300
 ```
 
+`opacity` sets the overlay's maximum opacity as a percentage. For example,
+`opacity = 60` makes the overlay 40% transparent while preserving the content
+behind it. The default is `100` (fully opaque).
+
+```bash
+augenblick --opacity 60
+```
+
 No compositor is needed. On X11 the screen is snapshotted before the overlay
 appears and the color is blended over that snapshot with XRender, so the
 content under the overlay is frozen for the duration of the blink. On Wayland
@@ -244,4 +254,3 @@ systemctl --user import-environment WAYLAND_DISPLAY DISPLAY
 augenblick speaks the X11 protocol directly and links no X11 library.
 
 **macOS:** [XQuartz](https://www.xquartz.org), installed and running; it is not part of macOS. Setup and `DISPLAY` are described in [macOS — Homebrew](#macos--homebrew), and apply to the pre-built binaries too.
-

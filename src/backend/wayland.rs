@@ -326,6 +326,7 @@ fn fill_wayland(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
   let (event_queue, state) = configure_screens(g, screens)?;
   let color = cfg.color();
   let fade = cfg.fade();
+  let opacity = cfg.opacity();
   let hold = super::hold(cfg);
   let mut pool = make_pool(&state)?;
 
@@ -339,7 +340,7 @@ fn fill_wayland(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
   };
 
   if fade.is_zero() {
-    draw_all(1.0)?;
+    draw_all(opacity)?;
     thread::sleep(hold);
   } else {
     let total = fade + hold + fade;
@@ -349,7 +350,7 @@ fn fill_wayland(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
       if elapsed >= total {
         break;
       }
-      draw_all(fade_alpha(elapsed, total, fade))?;
+      draw_all(fade_alpha(elapsed, total, fade) * opacity)?;
       thread::sleep(Duration::from_millis(FRAME_MS));
     }
   }
@@ -402,6 +403,7 @@ fn blink_wayland(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
   let frames = cfg.animation_frames();
   let color = cfg.color();
   let fade = cfg.fade();
+  let opacity = cfg.opacity();
   let hold = super::hold(cfg);
   let total = blink_duration(frames, hold);
   let start = Instant::now();
@@ -410,7 +412,7 @@ fn blink_wayland(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
   // lids of every output `closed` of the way shut (0 to 1), all at the
   // opacity the fade envelope gives right now
   let mut draw_lids = |closed: f32| -> Result<(), Box<dyn std::error::Error>> {
-    let alpha = fade_alpha(start.elapsed(), total, fade);
+    let alpha = fade_alpha(start.elapsed(), total, fade) * opacity;
     for screen in &state.screens {
       let (w, h) = screen.size.unwrap_or_default();
       // on odd heights the top lid takes the middle row
