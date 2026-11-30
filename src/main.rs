@@ -42,12 +42,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
   let colors: Vec<String> =
     cfg.colors().iter().map(|c| format!("#{c:06X}")).collect();
   println!(
-    "augenblick: blink every {} seconds, movement {}, animation {} frames, hold {} ms, fade {} ms, color {}",
+    "augenblick: blink every {} seconds, movement {}, animation {} frames, hold {} ms, fade {} ms, opacity {}%, color {}",
     cfg.sleep_secs(),
     cfg.movement().name(),
     cfg.animation_frames(),
     backend::hold(&cfg).as_millis(),
     cfg.fade().as_millis(),
+    (cfg.opacity() * 100.0) as u8,
     colors.join(" "),
   );
 
