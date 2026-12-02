@@ -42,6 +42,7 @@ pub struct Config {
   pub movement: Option<String>,
   pub fade: Option<u64>,
   pub hold: Option<u64>,
+  pub opacity: Option<i64>,
   // why the config file could not be used, reported by warnings()
   #[serde(skip)]
   load_error: Option<String>,
@@ -108,6 +109,13 @@ impl Config {
         DEFAULT_MOVEMENT.name()
       ));
     }
+    if let Some(opacity) = self.opacity
+      && !(0..=100).contains(&opacity)
+    {
+      warnings.push(format!(
+        "opacity {opacity} in {path} is not between 0 and 100, using 100"
+      ));
+    }
     let colors: Vec<&String> = self.color.iter().flatten().collect();
     let invalid: Vec<&&String> =
       colors.iter().filter(|c| parse_color(c).is_none()).collect();
@@ -141,6 +149,9 @@ impl Config {
     if let Some(v) = overrides.hold {
       self.hold = Some(v);
     }
+    if let Some(v) = overrides.opacity {
+      self.opacity = Some(v);
+    }
   }
 
   pub fn sleep_secs(&self) -> u64 {
@@ -160,6 +171,14 @@ impl Config {
   // the movement, see backend::hold
   pub fn hold(&self) -> Option<std::time::Duration> {
     self.hold.map(std::time::Duration::from_millis)
+  }
+
+  pub fn opacity(&self) -> f32 {
+    self
+      .opacity
+      .filter(|opacity| (0..=100).contains(opacity))
+      .unwrap_or(100) as f32
+      / 100.0
   }
 
   // movement from config, or the default when missing or invalid
@@ -206,6 +225,60 @@ pub fn parse_color(s: &str) -> Option<u32> {
   u32::from_str_radix(s, 16).ok().filter(|&v| v <= 0xFFFFFF)
 }
 
+fn parse_opacity(s: &str) -> Result<i64, String> {
+  let opacity: i64 = s
+    .parse()
+    .map_err(|_| "--opacity must be a number from 0 to 100".to_string())?;
+  if !(0..=100).contains(&opacity) {
+    return Err("--opacity must be a number from 0 to 100".to_string());
+  }
+  Ok(opacity)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn opacity_accepts_boundary_values() {
+    assert_eq!(parse_opacity("0"), Ok(0));
+    assert_eq!(parse_opacity("100"), Ok(100));
+    assert_eq!(parse_opacity("60"), Ok(60));
+  }
+
+  #[test]
+  fn opacity_rejects_values_outside_range() {
+    assert!(parse_opacity("-1").is_err());
+    assert!(parse_opacity("101").is_err());
+    assert!(parse_opacity("999999999999999999999999").is_err());
+  }
+
+  #[test]
+  fn config_opacity_out_of_range_warns_and_uses_default() {
+    for value in ["-1", "101"] {
+      let config: Config =
+        toml::from_str(&format!("opacity = {value}")).unwrap();
+      assert_eq!(config.opacity(), 1.0);
+      assert_eq!(
+        config.warnings("test.toml"),
+        [format!(
+          "opacity {value} in test.toml is not between 0 and 100, using 100"
+        )]
+      );
+    }
+  }
+
+  #[test]
+  fn config_opacity_accepts_boundary_values() {
+    let transparent: Config = toml::from_str("opacity = 0").unwrap();
+    let opaque: Config = toml::from_str("opacity = 100").unwrap();
+    assert_eq!(transparent.opacity(), 0.0);
+    assert_eq!(opaque.opacity(), 1.0);
+    assert!(transparent.warnings("test.toml").is_empty());
+    assert!(opaque.warnings("test.toml").is_empty());
+  }
+}
+
 #[derive(Default)]
 pub struct CliOverrides {
   pub sleep_secs: Option<u64>,
@@ -214,6 +287,7 @@ pub struct CliOverrides {
   pub movement: Option<String>,
   pub fade: Option<u64>,
   pub hold: Option<u64>,
+  pub opacity: Option<i64>,
 }
 
 pub struct Args {
@@ -268,6 +342,10 @@ pub fn parse_args() -> Result<Args, String> {
         overrides.hold =
           Some(v.parse().map_err(|_| "--hold must be a number")?);
       }
+      "--opacity" => {
+        let v = args.next().ok_or("--opacity requires a value")?;
+        overrides.opacity = Some(parse_opacity(&v)?);
+      }
       "--movement" => {
         let v = args.next().ok_or("--movement requires a value")?;
         if Movement::parse(&v).is_none() {
@@ -297,6 +375,7 @@ pub fn parse_args() -> Result<Args, String> {
           "  --fade <ms>             fade in and out over this many milliseconds (default: 0, off)\n",
           "  --hold <ms>             time the screen stays fully covered\n",
           "                          (default: 150 for blink, the length of a blink for fill)\n",
+          "  --opacity <percent>     overlay opacity, 0-100 (default: 100)\n",
           "  -V, --version           print version\n",
           "  -h, --help              show this help",
         ));
