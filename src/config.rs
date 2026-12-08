@@ -1,8 +1,12 @@
 use serde::{Deserialize, Deserializer};
 use std::hash::{BuildHasher, Hasher};
+use std::time::Duration;
 
 pub const DEFAULT_SLEEP_SECS: u64 = 4 * 60;
+// `animation_frames` predates `animation_duration_ms`: a sweep of n frames
+// lasted n + 1 delays of LEGACY_FRAME_MS, which still sets the default length
 pub const DEFAULT_ANIMATION_FRAMES: u32 = 20;
+const LEGACY_FRAME_MS: u64 = 16;
 pub const DEFAULT_COLOR: u32 = 0x000000;
 pub const DEFAULT_MOVEMENT: Movement = Movement::Blink;
 // fade in/out length in ms, 0 disables fading
@@ -36,6 +40,7 @@ impl Movement {
 #[derive(Deserialize, Default)]
 pub struct Config {
   pub sleep_secs: Option<u64>,
+  pub animation_duration_ms: Option<u64>,
   pub animation_frames: Option<u32>,
   #[serde(default, deserialize_with = "one_or_many")]
   pub color: Option<Vec<String>>,
@@ -134,8 +139,12 @@ impl Config {
     if let Some(v) = overrides.sleep_secs {
       self.sleep_secs = Some(v);
     }
-    if let Some(v) = overrides.animation_frames {
-      self.animation_frames = Some(v);
+    // a length given on the command line beats both keys of the file
+    if overrides.animation_duration_ms.is_some()
+      || overrides.animation_frames.is_some()
+    {
+      self.animation_duration_ms = overrides.animation_duration_ms;
+      self.animation_frames = overrides.animation_frames;
     }
     if let Some(ref v) = overrides.color {
       self.color = Some(v.clone());
@@ -158,19 +167,25 @@ impl Config {
     self.sleep_secs.unwrap_or(DEFAULT_SLEEP_SECS)
   }
 
-  pub fn animation_frames(&self) -> u32 {
-    self.animation_frames.unwrap_or(DEFAULT_ANIMATION_FRAMES)
+  // closing plus opening sweep, without the hold: `animation_duration_ms`
+  // when set, otherwise the wall time `animation_frames` used to take
+  pub fn animation_duration(&self) -> Duration {
+    let ms = self.animation_duration_ms.unwrap_or_else(|| {
+      let frames = self.animation_frames.unwrap_or(DEFAULT_ANIMATION_FRAMES);
+      2 * (u64::from(frames) + 1) * LEGACY_FRAME_MS
+    });
+    Duration::from_millis(ms)
   }
 
   // fade in and fade out length; zero means no fade
-  pub fn fade(&self) -> std::time::Duration {
-    std::time::Duration::from_millis(self.fade.unwrap_or(DEFAULT_FADE_MS))
+  pub fn fade(&self) -> Duration {
+    Duration::from_millis(self.fade.unwrap_or(DEFAULT_FADE_MS))
   }
 
   // time the screen stays fully covered, when set. The default depends on
   // the movement, see backend::hold
-  pub fn hold(&self) -> Option<std::time::Duration> {
-    self.hold.map(std::time::Duration::from_millis)
+  pub fn hold(&self) -> Option<Duration> {
+    self.hold.map(Duration::from_millis)
   }
 
   pub fn opacity(&self) -> f32 {
@@ -269,6 +284,40 @@ mod tests {
   }
 
   #[test]
+  fn animation_duration_defaults_to_the_legacy_frame_timing() {
+    let config = Config::default();
+    assert_eq!(config.animation_duration(), Duration::from_millis(672));
+    let frames: Config = toml::from_str("animation_frames = 10").unwrap();
+    assert_eq!(frames.animation_duration(), Duration::from_millis(352));
+  }
+
+  #[test]
+  fn animation_duration_ms_wins_over_animation_frames() {
+    let config: Config =
+      toml::from_str("animation_frames = 10\nanimation_duration_ms = 400")
+        .unwrap();
+    assert_eq!(config.animation_duration(), Duration::from_millis(400));
+  }
+
+  #[test]
+  fn cli_animation_length_replaces_both_config_keys() {
+    let mut config: Config =
+      toml::from_str("animation_duration_ms = 400").unwrap();
+    config.apply_overrides(&CliOverrides {
+      animation_frames: Some(10),
+      ..CliOverrides::default()
+    });
+    assert_eq!(config.animation_duration(), Duration::from_millis(352));
+
+    let mut config: Config = toml::from_str("animation_frames = 10").unwrap();
+    config.apply_overrides(&CliOverrides {
+      animation_duration_ms: Some(300),
+      ..CliOverrides::default()
+    });
+    assert_eq!(config.animation_duration(), Duration::from_millis(300));
+  }
+
+  #[test]
   fn config_opacity_accepts_boundary_values() {
     let transparent: Config = toml::from_str("opacity = 0").unwrap();
     let opaque: Config = toml::from_str("opacity = 100").unwrap();
@@ -282,6 +331,7 @@ mod tests {
 #[derive(Default)]
 pub struct CliOverrides {
   pub sleep_secs: Option<u64>,
+  pub animation_duration_ms: Option<u64>,
   pub animation_frames: Option<u32>,
   pub color: Option<Vec<String>>,
   pub movement: Option<String>,
@@ -320,6 +370,15 @@ pub fn parse_args() -> Result<Args, String> {
         let v = args.next().ok_or("--sleep_secs requires a value")?;
         overrides.sleep_secs =
           Some(v.parse().map_err(|_| "--sleep_secs must be a number")?);
+      }
+      "--animation_duration_ms" => {
+        let v = args
+          .next()
+          .ok_or("--animation_duration_ms requires a value")?;
+        overrides.animation_duration_ms = Some(
+          v.parse()
+            .map_err(|_| "--animation_duration_ms must be a number")?,
+        );
       }
       "--animation_frames" => {
         let v = args.next().ok_or("--animation_frames requires a value")?;
@@ -367,7 +426,10 @@ pub fn parse_args() -> Result<Args, String> {
           "  -c <path>               config file (default: ~/.config/augenblick/augenblick.toml)\n",
           "  -n <n>                  number of blinks, then exit (default: run forever)\n",
           "  --sleep_secs <n>        seconds between blinks (default: 240)\n",
-          "  --animation_frames <n>  frames per eyelid sweep (default: 20)\n",
+          "  --animation_duration_ms <ms>\n",
+          "                          closing plus opening sweep, without the hold (default: 672)\n",
+          "  --animation_frames <n>  older way to set the duration, as (n + 1) x 32 ms;\n",
+          "                          ignored when --animation_duration_ms is set\n",
           "  --color <hex>           eyelid color, e.g. #ff0000 (default: #000000);\n",
           "                          repeatable, each blink picks one at random\n",
           "  --movement <name>       blink: lids sweep in from top and bottom (default);\n",

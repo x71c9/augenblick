@@ -1,9 +1,10 @@
-use super::{FRAME_MS, blink_duration, fade_alpha};
+use super::{Ticker, fade_alpha, frame_interval, lid_closed};
 use crate::config::{Config, Movement};
 use std::thread;
 use std::time::{Duration, Instant};
 use x11rb::COPY_FROM_PARENT;
 use x11rb::connection::Connection;
+use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::render::{self, ConnectionExt as _, PictOp, Pictformat};
 use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::*;
@@ -41,6 +42,49 @@ impl super::Backend for X11Backend {
       Movement::Fill => fill_x11(&self.conn, &screen, cfg),
     }
   }
+}
+
+// Highest refresh rate among the active CRTCs, in mHz, from RandR. X11
+// without a compositor gives no signal when a frame reaches the display, so
+// frames are paced on this rate instead. None when RandR is missing or
+// reports no active mode.
+fn refresh_mhz(conn: &impl Connection, root: Window) -> Option<u32> {
+  let res = conn
+    .randr_get_screen_resources_current(root)
+    .ok()?
+    .reply()
+    .ok()?;
+  res
+    .crtcs
+    .iter()
+    .filter_map(|&crtc| {
+      conn
+        .randr_get_crtc_info(crtc, res.config_timestamp)
+        .ok()?
+        .reply()
+        .ok()
+    })
+    .filter(|crtc| crtc.mode != 0)
+    .filter_map(|crtc| res.modes.iter().find(|m| m.id == crtc.mode))
+    .filter_map(|mode| {
+      let flags = mode.mode_flags;
+      let mut lines = u64::from(mode.vtotal);
+      if flags.contains(randr::ModeFlag::DOUBLE_SCAN) {
+        lines *= 2;
+      }
+      if flags.contains(randr::ModeFlag::INTERLACE) {
+        lines /= 2;
+      }
+      let dots = u64::from(mode.htotal) * lines;
+      (dots > 0).then(|| (u64::from(mode.dot_clock) * 1000 / dots) as u32)
+    })
+    .max()
+}
+
+// `alpha` as the 16-bit value XRender paints with, to tell when a frame
+// would look the same as the previous one
+fn alpha_level(alpha: f32) -> u16 {
+  (alpha.clamp(0.0, 1.0) * 65535.0).round() as u16
 }
 
 fn intern(conn: &impl Connection, name: &str) -> u32 {
@@ -287,11 +331,13 @@ fn blink_x11(
 ) -> Result<(), Box<dyn std::error::Error>> {
   let w = screen.width_in_pixels;
   let h = screen.height_in_pixels;
-  let frames = cfg.animation_frames();
   let color = cfg.color();
   let fade = cfg.fade();
   let opacity = cfg.opacity();
   let hold = super::hold(cfg);
+  let sweep = cfg.animation_duration() / 2;
+  let total = 2 * sweep + hold;
+  let interval = frame_interval(refresh_mhz(conn, screen.root));
 
   // the snapshot must be taken before any overlay is mapped
   let fader = if fade.is_zero() && opacity >= 1.0 {
@@ -309,14 +355,10 @@ fn blink_x11(
     w,
     h,
     half_h: h.div_ceil(2),
-    fade,
-    opacity,
-    total: blink_duration(frames, hold),
-    start: Instant::now(),
   };
 
   // first frame painted before mapping so no bare window ever shows
-  lids.paint(conn, fader.as_ref(), 1)?;
+  lids.paint(conn, fader.as_ref(), 1, 0.0)?;
   conn.map_window(lids.top.win)?;
   conn.map_window(lids.bot.win)?;
   conn.flush()?;
@@ -324,19 +366,21 @@ fn blink_x11(
   thread::sleep(Duration::from_millis(50));
   while let Ok(Some(_)) = conn.poll_for_event() {}
 
-  animate(conn, &lids, fader.as_ref(), frames, true)?;
-  if fade.is_zero() {
-    thread::sleep(hold);
-  } else {
-    // keep the opacity envelope moving while the eye stays closed
-    let hold_end = Instant::now() + hold;
-    while Instant::now() < hold_end {
-      lids.paint(conn, fader.as_ref(), lids.half_h.max(1))?;
-      conn.flush()?;
-      thread::sleep(Duration::from_millis(FRAME_MS));
-    }
-  }
-  animate(conn, &lids, fader.as_ref(), frames, false)?;
+  animate(
+    conn,
+    total,
+    interval,
+    |elapsed, last: Option<(u16, u16)>| {
+      let closed = lid_closed(elapsed, sweep, hold);
+      let lid = ((lids.half_h as f32 * closed) as u16).max(1);
+      let alpha = fade_alpha(elapsed, total, fade) * opacity;
+      let frame = (lid, alpha_level(alpha));
+      if last != Some(frame) {
+        lids.paint(conn, fader.as_ref(), lid, alpha)?;
+      }
+      Ok(frame)
+    },
+  )?;
 
   lids.top.destroy(conn)?;
   lids.bot.destroy(conn)?;
@@ -361,6 +405,8 @@ fn fill_x11(
   let fade = cfg.fade();
   let opacity = cfg.opacity();
   let hold = super::hold(cfg);
+  let total = fade + hold + fade;
+  let interval = frame_interval(refresh_mhz(conn, screen.root));
 
   let fader = if fade.is_zero() && opacity >= 1.0 {
     None
@@ -373,24 +419,14 @@ fn fill_x11(
   conn.map_window(full.win)?;
   conn.flush()?;
 
-  if fade.is_zero() {
-    full.paint(conn, fader.as_ref(), 0, w, h, opacity)?;
-    conn.flush()?;
-    thread::sleep(hold);
-  } else {
-    let total = fade + hold + fade;
-    let start = Instant::now();
-    loop {
-      let elapsed = start.elapsed();
-      if elapsed >= total {
-        break;
-      }
-      let alpha = fade_alpha(elapsed, total, fade) * opacity;
+  animate(conn, total, interval, |elapsed, last: Option<u16>| {
+    let alpha = fade_alpha(elapsed, total, fade) * opacity;
+    let level = alpha_level(alpha);
+    if last != Some(level) {
       full.paint(conn, fader.as_ref(), 0, w, h, alpha)?;
-      conn.flush()?;
-      thread::sleep(Duration::from_millis(FRAME_MS));
     }
-  }
+    Ok(level)
+  })?;
   while let Ok(Some(_)) = conn.poll_for_event() {}
 
   full.destroy(conn)?;
@@ -402,29 +438,54 @@ fn fill_x11(
   Ok(())
 }
 
+// Runs `frame` once per display refresh until `total` has passed. `frame`
+// gets the time elapsed since the start and what the previous call returned,
+// paints only when the screen would change, and returns what it shows now.
+// After each call the server has handled every request, so frames never
+// queue up ahead of the display.
+fn animate<C: Connection, F: PartialEq + Copy>(
+  conn: &C,
+  total: Duration,
+  interval: Duration,
+  mut frame: impl FnMut(
+    Duration,
+    Option<F>,
+  ) -> Result<F, Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+  let start = Instant::now();
+  let mut ticker = Ticker::new(interval);
+  let mut last = None;
+  loop {
+    let elapsed = start.elapsed();
+    if elapsed >= total {
+      return Ok(());
+    }
+    let shown = frame(elapsed, last)?;
+    if last != Some(shown) {
+      conn.sync()?;
+      last = Some(shown);
+    }
+    ticker.wait();
+  }
+}
+
 struct Lids {
   top: Overlay,
   bot: Overlay,
   w: u16,
   h: u16,
   half_h: u16,
-  fade: Duration,
-  opacity: f32,
-  // wall time of the whole blink and when it started, for the fade envelope
-  total: Duration,
-  start: Instant,
 }
 
 impl Lids {
-  // both lids `lid` px tall, at the opacity the fade envelope gives right now
+  // both lids `lid` px tall, at opacity `alpha`
   fn paint(
     &self,
     conn: &impl Connection,
     fader: Option<&Fader>,
     lid: u16,
+    alpha: f32,
   ) -> Result<(), Box<dyn std::error::Error>> {
-    let alpha =
-      fade_alpha(self.start.elapsed(), self.total, self.fade) * self.opacity;
     // on odd heights the top lid takes the middle row
     let bot_lid = lid.min(self.h / 2).max(1);
     let bot_y = self.h - bot_lid;
@@ -446,23 +507,4 @@ impl Lids {
       .paint(conn, fader, bot_y as i16, self.w, bot_lid, alpha)?;
     Ok(())
   }
-}
-
-fn animate(
-  conn: &impl Connection,
-  lids: &Lids,
-  fader: Option<&Fader>,
-  frames: u32,
-  closing: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-  for frame in 0..=frames {
-    let progress = frame as f32 / frames as f32;
-    let eased = progress * progress * (3.0 - 2.0 * progress);
-    let t = if closing { eased } else { 1.0 - eased };
-    let lid = ((lids.half_h as f32) * t) as u16;
-    lids.paint(conn, fader, lid.max(1))?;
-    conn.flush()?;
-    thread::sleep(Duration::from_millis(FRAME_MS));
-  }
-  Ok(())
 }

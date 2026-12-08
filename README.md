@@ -25,7 +25,10 @@ Options:
   -c <path>               config file (default: ~/.config/augenblick/augenblick.toml)
   -n <n>                  number of blinks, then exit (default: run forever)
   --sleep_secs <n>        seconds between blinks (default: 240)
-  --animation_frames <n>  frames per eyelid sweep (default: 20)
+  --animation_duration_ms <ms>
+                          closing plus opening sweep, without the hold (default: 672)
+  --animation_frames <n>  older way to set the duration, as (n + 1) x 32 ms;
+                          ignored when --animation_duration_ms is set
   --color <hex>           eyelid color, e.g. #ff0000 (default: #000000);
                           repeatable, each blink picks one at random
   --movement <name>       blink: lids sweep in from top and bottom (default);
@@ -129,7 +132,7 @@ Archives for each platform are attached to every release on the
 
 ```toml
 sleep_secs = 240
-animation_frames = 20
+animation_duration_ms = 672
 color = "#000000"
 movement = "blink"
 fade = 0
@@ -170,11 +173,28 @@ movement = "fill"
 augenblick --movement fill
 ```
 
+`animation_duration_ms` sets how long the closing and the opening sweep of
+`blink` take together, in milliseconds, without the hold. The default, 672 ms,
+matches the former default of 20 frames.
+
+```toml
+animation_duration_ms = 400
+```
+
+```bash
+augenblick --animation_duration_ms 400
+```
+
+The older `animation_frames` key keeps working: when `animation_duration_ms`
+is not set, `n` frames give a duration of `(n + 1) x 32` ms, the time they
+used to take. When both are set, `animation_duration_ms` wins. A length given
+on the command line, with either flag, replaces both keys of the file.
+
 `hold` sets how long the screen stays fully covered, in milliseconds. With
 `blink` it is the pause between the closing and the opening sweep, 150 ms by
 default. With `fill` it is the whole covered time; when unset it lasts as long
-as a full blink would with the same `animation_frames`, about 800 ms with the
-defaults.
+as a full blink would, `animation_duration_ms` plus 150 ms, about 820 ms with
+the defaults.
 
 ```toml
 movement = "fill"
