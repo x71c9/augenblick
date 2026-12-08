@@ -1,8 +1,12 @@
 use serde::{Deserialize, Deserializer};
 use std::hash::{BuildHasher, Hasher};
+use std::time::Duration;
 
 pub const DEFAULT_SLEEP_SECS: u64 = 4 * 60;
+// `animation_frames` predates `animation_duration_ms`: a sweep of n frames
+// lasted n + 1 delays of LEGACY_FRAME_MS, which still sets the default length
 pub const DEFAULT_ANIMATION_FRAMES: u32 = 20;
+const LEGACY_FRAME_MS: u64 = 16;
 pub const DEFAULT_COLOR: u32 = 0x000000;
 pub const DEFAULT_MOVEMENT: Movement = Movement::Blink;
 // fade in/out length in ms, 0 disables fading
@@ -36,12 +40,14 @@ impl Movement {
 #[derive(Deserialize, Default)]
 pub struct Config {
   pub sleep_secs: Option<u64>,
+  pub animation_duration_ms: Option<u64>,
   pub animation_frames: Option<u32>,
   #[serde(default, deserialize_with = "one_or_many")]
   pub color: Option<Vec<String>>,
   pub movement: Option<String>,
   pub fade: Option<u64>,
   pub hold: Option<u64>,
+  pub opacity: Option<i64>,
   // why the config file could not be used, reported by warnings()
   #[serde(skip)]
   load_error: Option<String>,
@@ -108,6 +114,13 @@ impl Config {
         DEFAULT_MOVEMENT.name()
       ));
     }
+    if let Some(opacity) = self.opacity
+      && !(0..=100).contains(&opacity)
+    {
+      warnings.push(format!(
+        "opacity {opacity} in {path} is not between 0 and 100, using 100"
+      ));
+    }
     let colors: Vec<&String> = self.color.iter().flatten().collect();
     let invalid: Vec<&&String> =
       colors.iter().filter(|c| parse_color(c).is_none()).collect();
@@ -126,8 +139,12 @@ impl Config {
     if let Some(v) = overrides.sleep_secs {
       self.sleep_secs = Some(v);
     }
-    if let Some(v) = overrides.animation_frames {
-      self.animation_frames = Some(v);
+    // a length given on the command line beats both keys of the file
+    if overrides.animation_duration_ms.is_some()
+      || overrides.animation_frames.is_some()
+    {
+      self.animation_duration_ms = overrides.animation_duration_ms;
+      self.animation_frames = overrides.animation_frames;
     }
     if let Some(ref v) = overrides.color {
       self.color = Some(v.clone());
@@ -141,25 +158,42 @@ impl Config {
     if let Some(v) = overrides.hold {
       self.hold = Some(v);
     }
+    if let Some(v) = overrides.opacity {
+      self.opacity = Some(v);
+    }
   }
 
   pub fn sleep_secs(&self) -> u64 {
     self.sleep_secs.unwrap_or(DEFAULT_SLEEP_SECS)
   }
 
-  pub fn animation_frames(&self) -> u32 {
-    self.animation_frames.unwrap_or(DEFAULT_ANIMATION_FRAMES)
+  // closing plus opening sweep, without the hold: `animation_duration_ms`
+  // when set, otherwise the wall time `animation_frames` used to take
+  pub fn animation_duration(&self) -> Duration {
+    let ms = self.animation_duration_ms.unwrap_or_else(|| {
+      let frames = self.animation_frames.unwrap_or(DEFAULT_ANIMATION_FRAMES);
+      2 * (u64::from(frames) + 1) * LEGACY_FRAME_MS
+    });
+    Duration::from_millis(ms)
   }
 
   // fade in and fade out length; zero means no fade
-  pub fn fade(&self) -> std::time::Duration {
-    std::time::Duration::from_millis(self.fade.unwrap_or(DEFAULT_FADE_MS))
+  pub fn fade(&self) -> Duration {
+    Duration::from_millis(self.fade.unwrap_or(DEFAULT_FADE_MS))
   }
 
   // time the screen stays fully covered, when set. The default depends on
   // the movement, see backend::hold
-  pub fn hold(&self) -> Option<std::time::Duration> {
-    self.hold.map(std::time::Duration::from_millis)
+  pub fn hold(&self) -> Option<Duration> {
+    self.hold.map(Duration::from_millis)
+  }
+
+  pub fn opacity(&self) -> f32 {
+    self
+      .opacity
+      .filter(|opacity| (0..=100).contains(opacity))
+      .unwrap_or(100) as f32
+      / 100.0
   }
 
   // movement from config, or the default when missing or invalid
@@ -206,14 +240,104 @@ pub fn parse_color(s: &str) -> Option<u32> {
   u32::from_str_radix(s, 16).ok().filter(|&v| v <= 0xFFFFFF)
 }
 
+fn parse_opacity(s: &str) -> Result<i64, String> {
+  let opacity: i64 = s
+    .parse()
+    .map_err(|_| "--opacity must be a number from 0 to 100".to_string())?;
+  if !(0..=100).contains(&opacity) {
+    return Err("--opacity must be a number from 0 to 100".to_string());
+  }
+  Ok(opacity)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn opacity_accepts_boundary_values() {
+    assert_eq!(parse_opacity("0"), Ok(0));
+    assert_eq!(parse_opacity("100"), Ok(100));
+    assert_eq!(parse_opacity("60"), Ok(60));
+  }
+
+  #[test]
+  fn opacity_rejects_values_outside_range() {
+    assert!(parse_opacity("-1").is_err());
+    assert!(parse_opacity("101").is_err());
+    assert!(parse_opacity("999999999999999999999999").is_err());
+  }
+
+  #[test]
+  fn config_opacity_out_of_range_warns_and_uses_default() {
+    for value in ["-1", "101"] {
+      let config: Config =
+        toml::from_str(&format!("opacity = {value}")).unwrap();
+      assert_eq!(config.opacity(), 1.0);
+      assert_eq!(
+        config.warnings("test.toml"),
+        [format!(
+          "opacity {value} in test.toml is not between 0 and 100, using 100"
+        )]
+      );
+    }
+  }
+
+  #[test]
+  fn animation_duration_defaults_to_the_legacy_frame_timing() {
+    let config = Config::default();
+    assert_eq!(config.animation_duration(), Duration::from_millis(672));
+    let frames: Config = toml::from_str("animation_frames = 10").unwrap();
+    assert_eq!(frames.animation_duration(), Duration::from_millis(352));
+  }
+
+  #[test]
+  fn animation_duration_ms_wins_over_animation_frames() {
+    let config: Config =
+      toml::from_str("animation_frames = 10\nanimation_duration_ms = 400")
+        .unwrap();
+    assert_eq!(config.animation_duration(), Duration::from_millis(400));
+  }
+
+  #[test]
+  fn cli_animation_length_replaces_both_config_keys() {
+    let mut config: Config =
+      toml::from_str("animation_duration_ms = 400").unwrap();
+    config.apply_overrides(&CliOverrides {
+      animation_frames: Some(10),
+      ..CliOverrides::default()
+    });
+    assert_eq!(config.animation_duration(), Duration::from_millis(352));
+
+    let mut config: Config = toml::from_str("animation_frames = 10").unwrap();
+    config.apply_overrides(&CliOverrides {
+      animation_duration_ms: Some(300),
+      ..CliOverrides::default()
+    });
+    assert_eq!(config.animation_duration(), Duration::from_millis(300));
+  }
+
+  #[test]
+  fn config_opacity_accepts_boundary_values() {
+    let transparent: Config = toml::from_str("opacity = 0").unwrap();
+    let opaque: Config = toml::from_str("opacity = 100").unwrap();
+    assert_eq!(transparent.opacity(), 0.0);
+    assert_eq!(opaque.opacity(), 1.0);
+    assert!(transparent.warnings("test.toml").is_empty());
+    assert!(opaque.warnings("test.toml").is_empty());
+  }
+}
+
 #[derive(Default)]
 pub struct CliOverrides {
   pub sleep_secs: Option<u64>,
+  pub animation_duration_ms: Option<u64>,
   pub animation_frames: Option<u32>,
   pub color: Option<Vec<String>>,
   pub movement: Option<String>,
   pub fade: Option<u64>,
   pub hold: Option<u64>,
+  pub opacity: Option<i64>,
 }
 
 pub struct Args {
@@ -247,6 +371,15 @@ pub fn parse_args() -> Result<Args, String> {
         overrides.sleep_secs =
           Some(v.parse().map_err(|_| "--sleep_secs must be a number")?);
       }
+      "--animation_duration_ms" => {
+        let v = args
+          .next()
+          .ok_or("--animation_duration_ms requires a value")?;
+        overrides.animation_duration_ms = Some(
+          v.parse()
+            .map_err(|_| "--animation_duration_ms must be a number")?,
+        );
+      }
       "--animation_frames" => {
         let v = args.next().ok_or("--animation_frames requires a value")?;
         overrides.animation_frames = Some(
@@ -267,6 +400,10 @@ pub fn parse_args() -> Result<Args, String> {
         let v = args.next().ok_or("--hold requires a value")?;
         overrides.hold =
           Some(v.parse().map_err(|_| "--hold must be a number")?);
+      }
+      "--opacity" => {
+        let v = args.next().ok_or("--opacity requires a value")?;
+        overrides.opacity = Some(parse_opacity(&v)?);
       }
       "--movement" => {
         let v = args.next().ok_or("--movement requires a value")?;
@@ -289,7 +426,10 @@ pub fn parse_args() -> Result<Args, String> {
           "  -c <path>               config file (default: ~/.config/augenblick/augenblick.toml)\n",
           "  -n <n>                  number of blinks, then exit (default: run forever)\n",
           "  --sleep_secs <n>        seconds between blinks (default: 240)\n",
-          "  --animation_frames <n>  frames per eyelid sweep (default: 20)\n",
+          "  --animation_duration_ms <ms>\n",
+          "                          closing plus opening sweep, without the hold (default: 672)\n",
+          "  --animation_frames <n>  older way to set the duration, as (n + 1) x 32 ms;\n",
+          "                          ignored when --animation_duration_ms is set\n",
           "  --color <hex>           eyelid color, e.g. #ff0000 (default: #000000);\n",
           "                          repeatable, each blink picks one at random\n",
           "  --movement <name>       blink: lids sweep in from top and bottom (default);\n",
@@ -297,6 +437,7 @@ pub fn parse_args() -> Result<Args, String> {
           "  --fade <ms>             fade in and out over this many milliseconds (default: 0, off)\n",
           "  --hold <ms>             time the screen stays fully covered\n",
           "                          (default: 150 for blink, the length of a blink for fill)\n",
+          "  --opacity <percent>     overlay opacity, 0-100 (default: 100)\n",
           "  -V, --version           print version\n",
           "  -h, --help              show this help",
         ));
