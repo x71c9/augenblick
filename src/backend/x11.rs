@@ -228,6 +228,7 @@ fn make_overlay(
   w: u16,
   h: u16,
   color: u32,
+  bare: bool,
 ) -> Result<Overlay, Box<dyn std::error::Error>> {
   let win: Window = conn.generate_id()?;
   let gc: Gcontext = conn.generate_id()?;
@@ -243,9 +244,12 @@ fn make_overlay(
     0,
     WindowClass::INPUT_OUTPUT,
     screen.root_visual,
-    &CreateWindowAux::new()
-      .background_pixel(color)
-      .override_redirect(1),
+    &if bare {
+      CreateWindowAux::new().background_pixmap(x11rb::NONE)
+    } else {
+      CreateWindowAux::new().background_pixel(color)
+    }
+    .override_redirect(1),
   )?;
 
   conn.create_gc(gc, win, &CreateGCAux::new().foreground(color))?;
@@ -286,17 +290,18 @@ fn blink_x11(
   let frames = cfg.animation_frames();
   let color = cfg.color();
   let fade = cfg.fade();
+  let opacity = cfg.opacity();
   let hold = super::hold(cfg);
 
   // the snapshot must be taken before any overlay is mapped
-  let fader = if fade.is_zero() {
+  let fader = if fade.is_zero() && opacity >= 1.0 {
     None
   } else {
     Some(Fader::new(conn, screen, w, h)?)
   };
 
-  let top = make_overlay(conn, screen, w, 1, color)?;
-  let bot = make_overlay(conn, screen, w, 1, color)?;
+  let top = make_overlay(conn, screen, w, 1, color, fader.is_some())?;
+  let bot = make_overlay(conn, screen, w, 1, color, fader.is_some())?;
 
   let lids = Lids {
     top,
@@ -305,6 +310,7 @@ fn blink_x11(
     h,
     half_h: h.div_ceil(2),
     fade,
+    opacity,
     total: blink_duration(frames, hold),
     start: Instant::now(),
   };
@@ -353,20 +359,23 @@ fn fill_x11(
   let h = screen.height_in_pixels;
   let color = cfg.color();
   let fade = cfg.fade();
+  let opacity = cfg.opacity();
   let hold = super::hold(cfg);
 
-  let fader = if fade.is_zero() {
+  let fader = if fade.is_zero() && opacity >= 1.0 {
     None
   } else {
     Some(Fader::new(conn, screen, w, h)?)
   };
-  let full = make_overlay(conn, screen, w, h, color)?;
+  let full = make_overlay(conn, screen, w, h, color, fader.is_some())?;
 
   full.paint(conn, fader.as_ref(), 0, w, h, 0.0)?;
   conn.map_window(full.win)?;
   conn.flush()?;
 
   if fade.is_zero() {
+    full.paint(conn, fader.as_ref(), 0, w, h, opacity)?;
+    conn.flush()?;
     thread::sleep(hold);
   } else {
     let total = fade + hold + fade;
@@ -376,7 +385,7 @@ fn fill_x11(
       if elapsed >= total {
         break;
       }
-      let alpha = fade_alpha(elapsed, total, fade);
+      let alpha = fade_alpha(elapsed, total, fade) * opacity;
       full.paint(conn, fader.as_ref(), 0, w, h, alpha)?;
       conn.flush()?;
       thread::sleep(Duration::from_millis(FRAME_MS));
@@ -400,6 +409,7 @@ struct Lids {
   h: u16,
   half_h: u16,
   fade: Duration,
+  opacity: f32,
   // wall time of the whole blink and when it started, for the fade envelope
   total: Duration,
   start: Instant,
@@ -413,7 +423,8 @@ impl Lids {
     fader: Option<&Fader>,
     lid: u16,
   ) -> Result<(), Box<dyn std::error::Error>> {
-    let alpha = fade_alpha(self.start.elapsed(), self.total, self.fade);
+    let alpha =
+      fade_alpha(self.start.elapsed(), self.total, self.fade) * self.opacity;
     // on odd heights the top lid takes the middle row
     let bot_lid = lid.min(self.h / 2).max(1);
     let bot_y = self.h - bot_lid;
