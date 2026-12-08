@@ -4,13 +4,7 @@ A blink reminder for the desktop. At regular intervals it closes the screen like
 
 The name is German for "moment", literally "glance of the eye"; in Heidegger it denotes the "moment of vision".
 
-https://github.com/user-attachments/assets/7a6bac03-1e11-4abc-9f07-983a7cfbc963
-
-https://github.com/user-attachments/assets/7e22e591-1fbe-4ca1-9e5e-e41ee1ef960b
-
-https://github.com/user-attachments/assets/3917fc83-7be0-4c79-ab49-4c7f6c793b5c
-
-https://github.com/user-attachments/assets/dcbeb694-89b6-43fd-ba1b-dbab44d70101
+https://github.com/user-attachments/assets/9e8d5e58-9ed5-429f-a44e-a0e412ce2084
 
 ## Usage
 
